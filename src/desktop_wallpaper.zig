@@ -224,6 +224,9 @@ const MacBridge = struct {
     color_space: ?*anyopaque,
     display_id: u32,
     CGDisplayIsAsleep: *const fn (u32) callconv(.c) u32,
+    /// The main display and its bounds, read again once a second (followScreen).
+    CGMainDisplayID: *const fn () callconv(.c) u32,
+    CGDisplayBounds: *const fn (u32) callconv(.c) CGRect,
     CGWindowListCreate: *const fn (u32, u32) callconv(.c) ?*anyopaque,
     /// Spaces drawn as if visible this tick because a Space switch is under way (see swipeMask).
     swipe_mask: u16 = 0,
@@ -2028,12 +2031,13 @@ fn onStatusItemClick(_: ?*anyopaque, _: ?*anyopaque, _: ?*anyopaque) callconv(.c
         closePopover(b);
     } else {
         const mouse = b.msgRetPoint(b.NSEvent, b.sel_registerName("mouseLocation"));
-        openPopover(b, mouse.x);
+        openPopover(b, mouse.x, mouse.y);
     }
 }
 
-/// Shows the popover on its Spaces face, centred on `mid_x` (the eye, or the screen's middle).
-fn openPopover(b: *MacBridge, mid_x: f64) void {
+/// Shows the popover on its Spaces face, centred on `mid_x` (the eye, or the screen's middle), on
+/// the screen holding the point (mid_x, at_y): under that screen's menu bar.
+fn openPopover(b: *MacBridge, mid_x: f64, at_y: f64) void {
     b.popover_visible = true;
     // Every opening starts on the Spaces strip.
     b.pop_face = .spaces;
@@ -2046,8 +2050,9 @@ fn openPopover(b: *MacBridge, mid_x: f64) void {
     b.renderAllSpaces();
     const pop_w: f64 = @floatFromInt(POPOVER_W);
     const pop_h: f64 = @floatFromInt(POPOVER_H);
-    const px = reopen.popoverX(mid_x, b.screen_rect.size.width, pop_w);
-    const py = b.screen_rect.size.height - 30.0 - pop_h;
+    const scr = screenFrameAt(b, mid_x, at_y);
+    const px = scr.origin.x + reopen.popoverX(mid_x - scr.origin.x, scr.size.width, pop_w);
+    const py = scr.origin.y + scr.size.height - 30.0 - pop_h;
     const frame = CGRect{
         .origin = .{ .x = px, .y = py },
         .size = .{ .width = pop_w, .height = pop_h },
@@ -2061,6 +2066,53 @@ fn raisePopover(b: *MacBridge) void {
     b.msgBool(b.ns_app, b.sel_registerName("activateIgnoringOtherApps:"), true);
     b.msgId(b.popover_win, b.sel_registerName("makeKeyAndOrderFront:"), null);
     b.msgId(b.popover_win, b.sel_registerName("orderFrontRegardless"), null);
+}
+
+/// Follows the main display (issue #11). Its size used to be read once at launch, so after a
+/// display was connected or removed, or the resolution changed, every Space's window kept the
+/// old size (a larger window anchored at the bottom left shows only its lower-left part: the
+/// theme drawn too large, its centre moved up and right), and the popover opened where the old
+/// screen's top was, off the new one, so the eye seemed to do nothing. Once a second, compare the
+/// main display and its bounds; on a change, resize every Space's window to the new screen and
+/// close an open popover (the next click places it on the new screen).
+fn followScreen(b: *MacBridge) void {
+    if (b.offscreen or b.normal_window) return;
+    const id = b.CGMainDisplayID();
+    const r = b.CGDisplayBounds(id);
+    const old = b.screen_rect;
+    if (!screenMoved(b.display_id, old, id, r)) return;
+    std.debug.print("argus: screen changed: {d:.0}x{d:.0} -> {d:.0}x{d:.0} (main display {d} -> {d}); resizing the Space windows\n", .{
+        old.size.width, old.size.height, r.size.width, r.size.height, b.display_id, id,
+    });
+    b.display_id = id;
+    b.screen_rect = r;
+    for (&b.obs.spaces) |*sp| {
+        if (sp.desktop_win) |win| b.msgSetFrame(win, b.sel_registerName("setFrame:display:"), r, true);
+    }
+    if (b.popover_visible) closePopover(b);
+}
+
+/// True when the main display is another one, or its bounds changed. A zero-size reading (macOS
+/// mid-reconfiguration) is not a change: the next second reads it again.
+fn screenMoved(old_id: u32, old: CGRect, id: u32, r: CGRect) bool {
+    if (r.size.width < 1 or r.size.height < 1) return false;
+    return id != old_id or r.origin.x != old.origin.x or r.origin.y != old.origin.y or
+        r.size.width != old.size.width or r.size.height != old.size.height;
+}
+
+/// The frame of the screen holding the point (Cocoa coordinates: origin at the bottom left of
+/// the main screen), else the main screen's. With a menu bar on every display, the eye can be on
+/// a screen that is not the main one.
+fn screenFrameAt(b: *MacBridge, x: f64, y: f64) CGRect {
+    const NSScreen = b.objc_getClass("NSScreen") orelse return b.screen_rect;
+    const screens = b.msg0(NSScreen, b.sel_registerName("screens")) orelse return b.screen_rect;
+    const n: usize = @intCast(@max(0, b.msgRetInt(screens, b.sel_registerName("count"))));
+    for (0..n) |i| {
+        const s = b.msgUIntRetId(screens, b.sel_registerName("objectAtIndex:"), i) orelse continue;
+        const f = b.msgRetRect(s, b.sel_registerName("frame"));
+        if (x >= f.origin.x and x < f.origin.x + f.size.width and y >= f.origin.y and y <= f.origin.y + f.size.height) return f;
+    }
+    return b.screen_rect;
 }
 
 /// Middle of the eye on screen, or null when macOS hid it (behind the notch on a full menu bar).
@@ -2089,7 +2141,8 @@ fn revealArgus(b: *MacBridge) void {
         b.flushPopoverLayer();
         raisePopover(b);
     } else {
-        openPopover(b, eye orelse b.screen_rect.size.width * 0.5);
+        // The main screen's menu bar: the eye is there unless macOS hid it, and then the middle.
+        openPopover(b, eye orelse b.screen_rect.size.width * 0.5, b.screen_rect.size.height - 1.0);
     }
 }
 
@@ -2641,6 +2694,9 @@ fn onTick(_: ?*anyopaque, _: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
     if (g_quit_requested.load(.acquire) or (b.max_frames != 0 and b.frame_idx >= b.max_frames)) {
         quitArgus(b);
     }
+    // Once a second, follow the main display (connected, removed, resolution changed): before the
+    // sleep check below, which asks about b.display_id and must not ask about a display that left.
+    if ((b.frame_idx % 30) == 15) followScreen(b);
     // Pause completely (0% CPU) when display is asleep or lid is closed
     if (b.frame_idx > 5 and b.CGDisplayIsAsleep(b.display_id) != 0) {
         return;
@@ -3283,6 +3339,8 @@ pub fn main(init: std.process.Init) !void {
         .color_space = color_space,
         .display_id = display_id,
         .CGDisplayIsAsleep = CGDisplayIsAsleep,
+        .CGMainDisplayID = CGMainDisplayID,
+        .CGDisplayBounds = CGDisplayBounds,
         .CGWindowListCreate = CGWindowListCreate,
         .CGSessionCopyCurrentDictionary = CGSessionCopyCurrentDictionary,
         .cf_key_screen_locked = CFStringCreateWithCString(null, "CGSSessionScreenIsLocked", 0x08000100),
@@ -3767,4 +3825,18 @@ test "Metal-only themes load into a Space and render on the GPU" {
             try std.testing.expect(mtl.msg(usize, cb, "status", .{}) != 5);
         }
     }
+}
+
+test "screenMoved: a new display or new bounds is a change; the same screen or a zero-size reading is not" {
+    const rect = struct {
+        fn f(x: f64, y: f64, w: f64, h: f64) CGRect {
+            return .{ .origin = .{ .x = x, .y = y }, .size = .{ .width = w, .height = h } };
+        }
+    }.f;
+    const ext = rect(0, 0, 1920, 1200); // launched on an external display
+    try std.testing.expect(!screenMoved(2, ext, 2, rect(0, 0, 1920, 1200)));
+    try std.testing.expect(screenMoved(2, ext, 1, rect(0, 0, 1440, 900))); // back to the built-in one
+    try std.testing.expect(screenMoved(1, rect(0, 0, 1440, 900), 1, rect(0, 0, 1680, 1050))); // a new resolution
+    try std.testing.expect(screenMoved(1, ext, 1, rect(0, -300, 1920, 1200))); // the same size, moved
+    try std.testing.expect(!screenMoved(2, ext, 1, rect(0, 0, 0, 0))); // mid-reconfiguration
 }

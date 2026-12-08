@@ -69,6 +69,16 @@ somewhere else; `ARGUS_VERSION=0.1.9` picks a release.
    resumes if it was paused; no second copy starts. To get the eye back, quit a few other
    menu-bar apps; once it shows, hold ⌘ and drag it to the right so it keeps its place.
 
+   **Restart Argus without its menu:** quit it from Terminal and open it again.
+
+   ```sh
+   pkill -x Argus; sleep 1; open ~/Applications/Argus/Argus.app
+   ```
+
+   (Use the folder you installed it in, if not `~/Applications/Argus`.) Argus follows display
+   changes on its own (a display connected or removed, a new resolution): within a second the
+   theme fills the new screen.
+
 ### What works without Zig
 
 Every theme in the release works with no developer tools:
