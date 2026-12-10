@@ -6,6 +6,18 @@ All notable changes to Argus are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Argus follows display changes. It read the screen's size once, at launch, so after a display
+  was connected or removed, or the resolution changed, the theme kept the old size (drawn too
+  large, its centre moved up and right) and the popover opened off the new screen, so the eye
+  seemed to do nothing ([#11](https://github.com/gke0op/argus/issues/11)). Within a second of a
+  change, every Space's window now takes the new screen's size, and the popover opens under the
+  menu bar of the screen whose eye was clicked.
+- The themes folder button opens Finder in front. It used to run `open themes`, whose window
+  could come up behind the app in front; it now opens the folder in Argus itself, and says so
+  in the popover when it can't.
+
 ## [0.1.9] - 2026-11-22
 
 ### Added
